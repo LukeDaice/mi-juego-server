@@ -88,8 +88,16 @@ function sendError(ws, code, message) {
 // UPSTASH_REDIS_REST_TOKEN se guarda también en una base de datos Upstash
 // Redis (gratis) y se recarga de ahí al arrancar.
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const REDIS_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
-const REDIS_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+// Limpia valores pegados tal cual desde Upstash: comillas, "export NOMBRE=" o espacios
+function cleanEnv(v) {
+    let s = String(v || '').trim();
+    s = s.replace(/^export\s+/i, '').replace(/^UPSTASH_REDIS_REST_(URL|TOKEN)\s*=\s*/, '');
+    s = s.replace(/^["']+|["']+$/g, '').trim();
+    return s;
+}
+const REDIS_URL = cleanEnv(process.env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
+const REDIS_TOKEN = cleanEnv(process.env.UPSTASH_REDIS_REST_TOKEN);
+let redisLastError = '';
 const REDIS_ON = !!(REDIS_URL && REDIS_TOKEN);
 const REDIS_TRACKS_KEY = 'lb:tracks';            // SET con los nombres de pista
 const redisTrackKey = (t) => 'lb:track:' + t;     // HASH playerId -> JSON de la entrada
@@ -194,9 +202,11 @@ function flushToRedis() {
     lbFlushing = true;
     redisPipeline(cmds).then(() => {
         lbFlushing = false;
+        redisLastError = '';
         if (lbDirty.size) scheduleLeaderboardSave();
     }).catch((e) => {
         lbFlushing = false;
+        redisLastError = 'guardar: ' + (e.message || e.code || String(e));
         console.error('No se pudo guardar la clasificación en Redis (se reintentará):', e.message || e.code || String(e));
         for (const [track, ids] of batch) for (const pid of ids) markDirty(track, pid);
         scheduleLeaderboardSave(15000);
@@ -241,10 +251,12 @@ if (REDIS_ON) {
             attempt++;
             loadFromRedis().then(({ tracks, total }) => {
                 lbLoaded = true;
+                redisLastError = '';
                 console.log(`[⏱] Clasificación cargada de Upstash Redis: ${total} tiempos en ${tracks} pistas`);
                 scheduleLeaderboardSave(100);
                 resolve();
             }).catch((e) => {
+                redisLastError = 'cargar: ' + (e.message || e.code || String(e));
                 console.error(`No se pudo cargar la clasificación de Redis (intento ${attempt}):`, e.message || e.code || String(e));
                 if (attempt === 2) resolve(); // no bloquear las peticiones para siempre
                 setTimeout(tryLoad, Math.min(30000, 3000 * attempt));
@@ -313,7 +325,20 @@ function handleLeaderboard(req, res, url) {
             const top = sortedTrack(t)[0];
             return { track: t, count: Object.keys(leaderboard[t]).length, best: top ? { name: top[1].name, lap: top[1].lap } : null };
         });
-        sendJson(res, 200, { ok: true, tracks });
+        // Diagnóstico (sin revelar el token): ¿se está usando la base de datos?
+        let redisHost = '';
+        try { redisHost = REDIS_URL ? new URL(REDIS_URL).host : ''; } catch (e) { redisHost = 'URL inválida'; }
+        const storage = {
+            mode: REDIS_ON ? 'upstash' : 'solo_memoria',
+            url_set: !!process.env.UPSTASH_REDIS_REST_URL,
+            token_set: !!process.env.UPSTASH_REDIS_REST_TOKEN,
+            redis_host: redisHost,
+            loaded: lbLoaded,
+            pending_writes: [...lbDirty.values()].reduce((n, s) => n + s.size, 0),
+            last_error: redisLastError,
+            uptime_s: Math.round(process.uptime())
+        };
+        sendJson(res, 200, { ok: true, storage, tracks });
         return true;
     }
 
